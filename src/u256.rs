@@ -26,6 +26,37 @@ impl U256 {
     pub fn count_ones(&self) -> u32 {
         self.0.iter().cloned().map(u64::count_ones).sum()
     }
+
+    /// Create a U256 with only bit `pos` set (pos 0..=255).
+    #[inline(always)]
+    pub fn from_bit(pos: u8) -> Self {
+        let mut result = U256([0; 4]);
+        result.0[(pos >> 6) as usize] = 1u64 << (pos & 63);
+        result
+    }
+
+    /// Test whether bit `pos` is set.
+    #[inline(always)]
+    pub fn test_bit(&self, pos: u8) -> bool {
+        (self.0[(pos >> 6) as usize] >> (pos & 63)) & 1 != 0
+    }
+
+    /// Count set bits below position `pos`.
+    #[inline(always)]
+    pub fn count_ones_below(&self, pos: u8) -> u32 {
+        let word_idx = (pos >> 6) as usize;
+        let bit_idx = pos & 63;
+        let mut count = 0u32;
+        let mut i = 0;
+        while i < word_idx {
+            count += self.0[i].count_ones();
+            i += 1;
+        }
+        if bit_idx > 0 {
+            count += (self.0[word_idx] & ((1u64 << bit_idx) - 1)).count_ones();
+        }
+        count
+    }
 }
 
 impl BitAnd for U256 {

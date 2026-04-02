@@ -18,8 +18,8 @@
     missing_debug_implementations,
     unreachable_pub,
     rustdoc::broken_intra_doc_links,
-    unsafe_code
 )]
+#![allow(unsafe_code)]
 #![warn(rust_2018_idioms)]
 #![no_std]
 
@@ -38,6 +38,54 @@ use alloc::{
 use core::ops::RangeFrom;
 
 use self::u256::U256;
+
+macro_rules! impl_table_mask_ops {
+    ($($int_type:ty),+) => {$(
+        impl MaskOps for $int_type {
+            #[inline(always)]
+            fn evaluate_child(mask: Self, c: u8, edge_start: u32, masks: &[Self; 256]) -> Option<u32> {
+                let c_mask = masks[c as usize];
+                let mask_res = mask & c_mask;
+                (mask_res > 0).then(|| {
+                    let smaller_bits = mask_res - 1;
+                    let smaller_bits_mask = smaller_bits & mask;
+                    let index_offset = smaller_bits_mask.count_ones();
+                    edge_start + index_offset
+                })
+            }
+
+            fn build_masks(used_bytes: BTreeSet<u8>) -> [Self; 256] {
+                let mut mask: Self = 1;
+                let mut byte_masks = [0 as Self; 256];
+                for c in used_bytes.into_iter() {
+                    byte_masks[c as usize] = mask;
+                    mask <<= 1;
+                }
+                byte_masks
+            }
+        }
+    )+}
+}
+
+impl_table_mask_ops!(u8, u16, u32, u64, u128);
+
+impl MaskOps for U256 {
+    #[inline(always)]
+    fn evaluate_child(mask: Self, c: u8, edge_start: u32, _masks: &[Self; 256]) -> Option<u32> {
+        if !mask.test_bit(c) {
+            return None;
+        }
+        Some(edge_start + mask.count_ones_below(c))
+    }
+
+    fn build_masks(used_bytes: BTreeSet<u8>) -> [Self; 256] {
+        let mut byte_masks = [U256::default(); 256];
+        for c in used_bytes.into_iter() {
+            byte_masks[c as usize] = U256::from_bit(c);
+        }
+        byte_masks
+    }
+}
 
 #[derive(Debug, Clone)]
 #[repr(transparent)]
@@ -91,7 +139,19 @@ impl MasksByByte {
 #[derive(Debug, Clone)]
 pub struct TrieHardSized<'a, T, I> {
     masks: MasksByByteSized<I>,
-    nodes: Vec<TrieState<'a, T, I>>,
+    // Hot path: search data for each node. Pure leaf nodes have mask=0.
+    search_nodes: Vec<SearchNodeSoA<I>>,
+    // Cold path: leaf key+value, indexed same as search_nodes. None for pure Search nodes.
+    leaf_data: Vec<Option<(&'a [u8], T)>>,
+}
+
+/// SoA search node: hot data stored contiguously for cache efficiency.
+/// Pure leaf nodes have mask=0 (default) and edge_start=0; evaluate() returns
+/// None for any byte, so the caller falls through to the leaf data check.
+#[derive(Debug, Clone)]
+struct SearchNodeSoA<I> {
+    mask: I,
+    edge_start: u32,
 }
 
 impl<'a, T, I> Default for TrieHardSized<'a, T, I>
@@ -101,7 +161,8 @@ where
     fn default() -> Self {
         Self {
             masks: MasksByByteSized::default(),
-            nodes: Default::default(),
+            search_nodes: Default::default(),
+            leaf_data: Default::default(),
         }
     }
 }
@@ -110,6 +171,11 @@ where
 struct StateSpec<'a> {
     prefix: &'a [u8],
     index: usize,
+}
+
+trait MaskOps: Sized + Copy + Default {
+    fn evaluate_child(mask: Self, c: u8, edge_start: u32, masks: &[Self; 256]) -> Option<u32>;
+    fn build_masks(used_bytes: BTreeSet<u8>) -> [Self; 256];
 }
 
 #[derive(Debug, Clone)]
@@ -456,16 +522,10 @@ macro_rules! trie_impls {
 
     (_impl $int_type:ty) => {
 
-        impl SearchNode<$int_type> {
-            fn evaluate<T>(&self, c: u8, trie: &TrieHardSized<'_, T, $int_type>) -> Option<usize> {
-                let c_mask = trie.masks.0[c as usize];
-                let mask_res = self.mask & c_mask;
-                (mask_res > 0).then(|| {
-                    let smaller_bits = mask_res - 1;
-                    let smaller_bits_mask = smaller_bits & self.mask;
-                    let index_offset = smaller_bits_mask.count_ones() as usize;
-                    self.edge_start + index_offset
-                })
+        impl SearchNodeSoA<$int_type> {
+            #[inline(always)]
+            fn evaluate(&self, c: u8, masks: &[$int_type; 256]) -> Option<u32> {
+                <$int_type as MaskOps>::evaluate_child(self.mask, c, self.edge_start, masks)
             }
         }
 
@@ -511,36 +571,39 @@ macro_rules! trie_impls {
             /// assert!(sized_trie.get_from_bytes(b"don't").is_none());
             /// ```
             pub fn get_from_bytes(&self, key: &[u8]) -> Option<T> {
-                let mut state = self.nodes.get(0)?;
-
-                for (i, c) in key.iter().enumerate() {
-
-                    let next_state_opt = match state {
-                        TrieState::Leaf(k, value) => {
-                            return (
-                                k.len() == key.len()
-                                && k[i..] == key[i..]
-                            ).then_some(*value)
-                        }
-                        TrieState::Search(search)
-                        | TrieState::SearchOrLeaf(_, _, search) => {
-                            search.evaluate(*c, self)
-                        }
-                    };
-
-                    if let Some(next_state_index) = next_state_opt {
-                        state = &self.nodes[next_state_index];
-                    } else {
-                        return None;
-                    }
+                if self.search_nodes.is_empty() {
+                    return None;
                 }
+                let mut current: u32 = 0;
 
-                if let TrieState::Leaf(k, value)
-                    | TrieState::SearchOrLeaf(k, value, _) = state
-                {
-                    (k.len() == key.len()).then_some(*value)
-                } else {
-                    None
+                // SAFETY: current is always a valid index. It starts at 0
+                // (checked non-empty above) and is only updated to values
+                // returned by evaluate(), which produces indices that are
+                // valid by construction (edge_start + popcount offset, both
+                // set during trie building from valid BFS traversal).
+                let search_nodes = self.search_nodes.as_ptr();
+                let leaf_data = self.leaf_data.as_ptr();
+                let masks = &self.masks.0;
+
+                unsafe {
+                    for c in key.iter() {
+                        let node = &*search_nodes.add(current as usize);
+                        if let Some(next_index) = node.evaluate(*c, masks) {
+                            current = next_index;
+                        } else if node.edge_start == 0 {
+                            // Leaf node (mask=0, edge_start=0): check suffix
+                            return (*leaf_data.add(current as usize))
+                                .filter(|(k, _)| k.len() == key.len() && **k == *key)
+                                .map(|(_, v)| v);
+                        } else {
+                            // Search node: byte not in children, definite miss
+                            return None;
+                        }
+                    }
+
+                    (*leaf_data.add(current as usize))
+                        .filter(|(k, _)| k.len() == key.len())
+                        .map(|(_, v)| v)
                 }
             }
 
@@ -590,35 +653,27 @@ macro_rules! trie_impls {
             /// ```
             pub fn prefix_search<K: AsRef<[u8]>>(&self, prefix: K) -> TrieIterSized<'_, 'a, T, $int_type> {
                 let key = prefix.as_ref();
-                let mut node_index = 0;
-                let Some(mut state) = self.nodes.get(node_index) else {
+                let mut node_index: u32 = 0;
+                if self.search_nodes.is_empty() {
                     return TrieIterSized::empty(self);
-                };
+                }
 
                 for (i, c) in key.iter().enumerate() {
-                    let next_state_opt = match state {
-                        TrieState::Leaf(k, _) => {
-                            if k.len() == key.len() && k[i..] == key[i..] {
-                                return TrieIterSized::new(self, node_index);
-                            } else {
-                                return TrieIterSized::empty(self);
+                    let search = &self.search_nodes[node_index as usize];
+                    if let Some(next_index) = search.evaluate(*c, &self.masks.0) {
+                        node_index = next_index;
+                    } else {
+                        // Leaf node or byte not found. Check if leaf key matches prefix.
+                        if let Some((k, _)) = self.leaf_data[node_index as usize] {
+                            if k.len() >= key.len() && k[..key.len()] == *key {
+                                return TrieIterSized::new(self, node_index as usize);
                             }
                         }
-                        TrieState::Search(search)
-                        | TrieState::SearchOrLeaf(_, _, search) => {
-                            search.evaluate(*c, self)
-                        }
-                    };
-
-                    if let Some(next_state_index) = next_state_opt {
-                        node_index = next_state_index;
-                        state = &self.nodes[next_state_index];
-                    } else {
                         return TrieIterSized::empty(self);
                     }
                 }
 
-                TrieIterSized::new(self, node_index)
+                TrieIterSized::new(self, node_index as usize)
             }
 
             /// Find the closest ancestor to the given key, where an ancestor is defined as the
@@ -647,43 +702,35 @@ macro_rules! trie_impls {
                 &self,
                 key: K,
             ) -> Option<(&[u8], T)> {
-                self.ancestor_recurse(0, key.as_ref(), self.nodes.get(0)?)
+                if self.search_nodes.is_empty() {
+                    return None;
+                }
+                self.ancestor_recurse(0, 0, key.as_ref())
             }
 
             fn ancestor_recurse(
                 &self,
+                node_index: u32,
                 i: usize,
                 key: &[u8],
-                state: &TrieState<'a, T, $int_type>,
             ) -> Option<(&[u8], T)> {
-                match state {
-                    TrieState::Leaf(k, value) => {
-                        (
-                            k.len() <= key.len()
-                            && k[i..] == key[i..k.len()]
-                        ).then_some((k, *value))
-                    }
-                    TrieState::Search(search) => {
-                        let c = key.get(i)?;
-                        let next_state_index = search.evaluate(*c, self)?;
-                        self.ancestor_recurse(i + 1, key, &self.nodes[next_state_index])
-                    }
-                    TrieState::SearchOrLeaf(k, value, search) => {
-                        // lambda to enable using `?` operator
-                        let search = || {
-                            let c = key.get(i)?;
-                            let next_state_index = search.evaluate(*c, self)?;
-                            self.ancestor_recurse(i + 1, key, &self.nodes[next_state_index])
-                        };
+                let search = &self.search_nodes[node_index as usize];
+                let leaf = self.leaf_data[node_index as usize];
 
-                        search().or_else(|| {
-                            (
-                                k.len() <= key.len()
-                                && k[i..] == key[i..k.len()]
-                            ).then_some((k, *value))
-                        })
-                    }
-                }
+                // Try to go deeper first
+                let deeper = (|| {
+                    let c = key.get(i)?;
+                    let next_index = search.evaluate(*c, &self.masks.0)?;
+                    self.ancestor_recurse(next_index, i + 1, key)
+                })();
+
+                deeper.or_else(|| {
+                    let (k, value) = leaf?;
+                    (
+                        k.len() <= key.len()
+                        && k[i..] == key[i..k.len()]
+                    ).then_some((k, value))
+                })
             }
         }
 
@@ -695,8 +742,8 @@ macro_rules! trie_impls {
                     .map(|(k, v)| (*k, *v))
                     .collect::<BTreeMap<_, _>>();
 
-                let mut nodes = Vec::new();
-                let mut next_index = 1;
+                let mut build_nodes: Vec<TrieState<'_, _, $int_type>> = Vec::new();
+                let mut next_index: usize = 1;
 
                 let root_state_spec = StateSpec {
                     prefix: &[],
@@ -707,8 +754,8 @@ macro_rules! trie_impls {
                 spec_queue.push_back(root_state_spec);
 
                 while let Some(spec) = spec_queue.pop_front() {
-                    debug_assert_eq!(spec.index, nodes.len());
-                    let (state, next_specs) = TrieState::<'_, _, $int_type>::new(
+                    debug_assert_eq!(spec.index, build_nodes.len());
+                    let (state, next_specs) = TrieState::<'_, _, $int_type>::build(
                         spec,
                         next_index,
                         &masks.0,
@@ -717,19 +764,56 @@ macro_rules! trie_impls {
 
                     next_index += next_specs.len();
                     spec_queue.extend(next_specs);
-                    nodes.push(state);
+                    build_nodes.push(state);
+                }
+
+                // Convert from AoS (build-time) to SoA (runtime)
+                let len = build_nodes.len();
+                let mut search_nodes = Vec::with_capacity(len);
+                let mut leaf_data = Vec::with_capacity(len);
+
+                for state in build_nodes {
+                    match state {
+                        TrieState::Leaf(k, v) => {
+                            search_nodes.push(SearchNodeSoA {
+                                mask: Default::default(),
+                                edge_start: 0,
+                            });
+                            leaf_data.push(Some((k, v)));
+                        }
+                        TrieState::Search(sn) => {
+                            search_nodes.push(SearchNodeSoA {
+                                mask: sn.mask,
+                                edge_start: sn.edge_start as u32,
+                            });
+                            leaf_data.push(None);
+                        }
+                        TrieState::SearchOrLeaf(k, v, sn) => {
+                            search_nodes.push(SearchNodeSoA {
+                                mask: sn.mask,
+                                edge_start: sn.edge_start as u32,
+                            });
+                            leaf_data.push(Some((k, v)));
+                        }
+                    }
                 }
 
                 TrieHardSized {
-                    nodes,
+                    search_nodes,
+                    leaf_data,
                     masks,
                 }
             }
         }
 
+        impl MasksByByteSized<$int_type> {
+            fn new(used_bytes: BTreeSet<u8>) -> Self {
+                Self(<$int_type as MaskOps>::build_masks(used_bytes))
+            }
+        }
 
-        impl <'a, T> TrieState<'a, T, $int_type> where T: 'a + Copy {
-            fn new(
+        impl<'a, T> TrieState<'a, T, $int_type> where T: 'a + Copy {
+            fn build(
                 spec: StateSpec<'a>,
                 edge_start: usize,
                 byte_masks: &[$int_type; 256],
@@ -755,8 +839,6 @@ macro_rules! trie_impls {
                             prefix_match = Some((key, *val));
                             None
                         } else {
-                            // Safety: The byte at prefix_len must exist otherwise we
-                            // would have ended up in the other branch of this statement
                             let next_c = key.get(prefix_len).unwrap();
                             let next_prefix = &key[..next_prefix_len];
 
@@ -773,22 +855,18 @@ macro_rules! trie_impls {
                     .into_iter()
                     .collect::<Vec<_>>();
 
-                // Safety: last_seen will be present because we saw at least one
-                //         entry must be present for this function to be called
                 let (last_k, last_v) = last_seen.unwrap();
 
                 if children_seen == 1 {
                     return (TrieState::Leaf(last_k, last_v), vec![]);
                 }
 
-                // No next_states means we hit a leaf node
                 if next_states_paired.is_empty() {
-                    return (TrieState::Leaf(last_k, last_v), vec![], );
+                    return (TrieState::Leaf(last_k, last_v), vec![]);
                 }
 
                 let mut mask = Default::default();
 
-                // Update the index for the next state now that we have ordered by
                 let next_state_specs = next_states_paired
                     .into_iter()
                     .enumerate()
@@ -812,23 +890,6 @@ macro_rules! trie_impls {
             }
         }
 
-        impl MasksByByteSized<$int_type> {
-            fn new(used_bytes: BTreeSet<u8>) -> Self {
-                let mut mask = Default::default();
-                mask += 1;
-
-                let mut byte_masks = [Default::default(); 256];
-
-                for c in used_bytes.into_iter() {
-                    byte_masks[c as usize] = mask;
-                    mask <<= 1;
-
-                }
-
-                Self(byte_masks)
-            }
-        }
-
         impl <'b, 'a, T> Iterator for TrieIterSized<'b, 'a, T, $int_type>
         where
             T: Copy
@@ -836,55 +897,47 @@ macro_rules! trie_impls {
             type Item = (&'a [u8], T);
 
             fn next(&mut self) -> Option<Self::Item> {
-
-                use TrieState as T;
                 use TrieNodeIterStage as S;
 
-                while let Some((node, node_index, stage)) = self.stack.pop()
-                    .and_then(|TrieNodeIter { node_index, stage }| {
-                        self.trie.nodes.get(node_index).map(|node| (node, node_index, stage))
-                    })
-                {
-                    match (node, stage) {
-                        (T::Leaf(key, value), S::Inner) => return Some((*key, *value)),
-                        (T::SearchOrLeaf(key, value, search), S::Inner) => {
-                            self.stack.push(TrieNodeIter {
-                                node_index,
-                                stage: TrieNodeIterStage::Child(0, search.mask.count_ones() as usize)
-                            });
-                            self.stack.push(TrieNodeIter {
-                                node_index: search.edge_start,
-                                stage: Default::default()
-                            });
-                            return Some((*key, *value));
+                while let Some(TrieNodeIter { node_index, stage }) = self.stack.pop() {
+                    if node_index >= self.trie.search_nodes.len() {
+                        continue;
+                    }
+                    let search = &self.trie.search_nodes[node_index];
+                    let leaf = self.trie.leaf_data[node_index];
+
+                    match stage {
+                        S::Inner => {
+                            let child_count = search.mask.count_ones() as usize;
+                            if child_count > 0 {
+                                // Has children — schedule child traversal
+                                self.stack.push(TrieNodeIter {
+                                    node_index,
+                                    stage: S::Child(0, child_count),
+                                });
+                                self.stack.push(TrieNodeIter {
+                                    node_index: search.edge_start as usize,
+                                    stage: Default::default(),
+                                });
+                            }
+                            // Emit value if present (leaf or search-or-leaf)
+                            if let Some((key, value)) = leaf {
+                                return Some((key, value));
+                            }
                         }
-                        (T::Search(search), S::Inner) => {
-                            self.stack.push(TrieNodeIter {
-                                node_index,
-                                stage: TrieNodeIterStage::Child(0, search.mask.count_ones() as usize)
-                            });
-                            self.stack.push(TrieNodeIter {
-                                node_index: search.edge_start,
-                                stage: Default::default()
-                            });
-                        }
-                        (
-                            T::SearchOrLeaf(_, _, search) | T::Search(search),
-                            S::Child(mut child, child_count)
-                        ) => {
+                        S::Child(mut child, child_count) => {
                             child += 1;
                             if child < child_count {
                                 self.stack.push(TrieNodeIter {
                                     node_index,
-                                    stage: TrieNodeIterStage::Child(child, child_count)
+                                    stage: S::Child(child, child_count),
                                 });
                                 self.stack.push(TrieNodeIter {
-                                    node_index: search.edge_start + child,
-                                    stage: Default::default()
+                                    node_index: search.edge_start as usize + child,
+                                    stage: Default::default(),
                                 });
                             }
                         }
-                        _ => unreachable!()
                     }
                 }
 
